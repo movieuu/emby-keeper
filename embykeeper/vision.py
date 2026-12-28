@@ -93,7 +93,10 @@ async def zhipu_ocr_image(
     if hint:
         prompt_parts.append(hint)
     if expected_len:
-        lens = [str(n) for n in expected_len]
+        if isinstance(expected_len, (int, str)):
+            lens = [str(expected_len)]
+        else:
+            lens = [str(n) for n in expected_len]
         if lens:
             prompt_parts.append(f"验证码长度应为 {', '.join(lens)} 位。")
     prompt_parts.append("只输出验证码本身，禁止输出任何解释、空格、引号、标点或多余文字。")

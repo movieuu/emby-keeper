@@ -361,12 +361,13 @@ class BotCheckin(BaseBotCheckin):
                                 self.log.debug(f"[gray50]设为已读失败: {ident}[/]")
                             except FloodWait:
                                 self.log.debug(f"[gray50]设为已读因访问超限而失败: {ident}[/]")
+            except (asyncio.TimeoutError, TimeoutError):
+                # Python 3.11+ 中 asyncio.TimeoutError 是 TimeoutError(OSError) 的子类, 必须先于 OSError 捕获
+                pass
             except OSError as e:
                 self.log.warning(f'初始化错误: "{e}", 签到器将停止.')
                 show_exception(e)
                 return self.ctx.finish(RunStatus.FAIL, f"初始化错误: {e}")
-            except asyncio.TimeoutError:
-                pass
             finally:
                 if not self.chat_name:
                     if old_mute_until:
@@ -379,7 +380,7 @@ class BotCheckin(BaseBotCheckin):
                         else:
                             self.log.debug(f"[gray50]重新设置通知设置成功: {ident}[/]")
             if not self.finished.is_set():
-                self.log.warning("无法在时限内完成签到.")
+                self.log.warning(f"无法在时限内完成签到 (超过 {self.timeout} 秒未收到匹配的回复).")
                 return self.ctx.finish(RunStatus.FAIL, "无法在时限内完成签到")
             elif self.current_retries <= self.valid_retries:
                 if (
@@ -454,6 +455,10 @@ class BotCheckin(BaseBotCheckin):
             task = asyncio.create_task(self.message_handler(client, message))
             self._handler_tasks.add(task)
             await task
+        except (asyncio.TimeoutError, TimeoutError):
+            self.log.info("处理机器人回复超时, 正在重试.")
+            await self.retry()
+            message.continue_propagation()
         except OSError as e:
             self.log.info(f'发生错误: "{e}", 正在重试.')
             show_exception(e)
@@ -568,7 +573,11 @@ class BotCheckin(BaseBotCheckin):
 
         async def try_zhipu():
             nonlocal last_err
-            text = await zhipu_ocr_image(image_bytes, self.bot_captcha_char_range, self.bot_captcha_len)
+            try:
+                text = await zhipu_ocr_image(image_bytes, self.bot_captcha_char_range, self.bot_captcha_len)
+            except Exception as e:
+                last_err = f"智谱识别异常: {e}"
+                return None
             if not text:
                 last_err = "智谱识别为空或调用失败"
             return text

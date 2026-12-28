@@ -277,3 +277,56 @@ async def test_on_photo_zhipu_fallback_on_retry_and_length_mismatch(monkeypatch)
     await chk2.on_photo(FakeMessage("captcha", None))
     assert chk2.on_captcha.await_args[0][1] == "A7B9"
     chk2._local_ocr.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_zhipu_ocr_image_accepts_int_expected_len(monkeypatch):
+    from embykeeper import vision
+
+    monkeypatch.setenv("ZHIPU_API_KEY", "fake-key")
+    prompts = []
+
+    async def fake_chat(payload, timeout=30):
+        prompts.append(payload["messages"][0]["content"][1]["text"])
+        return "A7B9"
+
+    monkeypatch.setattr(vision, "_chat", fake_chat)
+
+    # Peach 等签到器将 bot_captcha_len 设为单个整数 (如 4), 不能报 'int' object is not iterable
+    assert await vision.zhipu_ocr_image(b"png-bytes", expected_len=4) == "A7B9"
+    assert "4 位" in prompts[-1]
+
+    assert await vision.zhipu_ocr_image(b"png-bytes", expected_len=[4, 6]) == "A7B9"
+    assert "4, 6 位" in prompts[-1]
+
+    assert await vision.zhipu_ocr_image(b"png-bytes", expected_len=None) == "A7B9"
+
+
+@pytest.mark.asyncio
+async def test_on_photo_survives_zhipu_exception(monkeypatch):
+    from io import BytesIO
+    from embykeeper.telegram.checkiner import _base as base_mod
+
+    client = make_client()
+
+    async def fake_download_media(message, in_memory=True):
+        return BytesIO(b"\x89PNG\r\n\x1a\nfake")
+
+    client.download_media = fake_download_media
+
+    chk = TemplateACheckin(client=client, config={"bot_captcha_len": 4}, timeout=5)
+    chk.bot_captcha_len = 4
+    chk.current_retries = 1  # 优先走智谱
+    chk.retry = AsyncMock()
+    monkeypatch.setenv("ZHIPU_API_KEY", "fake-key")
+
+    async def broken_zhipu(*args, **kwargs):
+        raise TypeError("unexpected helper bug")
+
+    monkeypatch.setattr(base_mod, "zhipu_ocr_image", broken_zhipu)
+    orig_sleep = asyncio.sleep
+    monkeypatch.setattr(asyncio, "sleep", lambda s: orig_sleep(0))
+
+    # 智谱辅助函数抛异常时不得让整个签到任务崩溃, 应走正常重试流程
+    await chk.on_photo(FakeMessage("captcha", None))
+    chk.retry.assert_awaited_once()
