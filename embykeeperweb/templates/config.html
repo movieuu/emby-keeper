@@ -96,7 +96,7 @@
             ></div>
             <div class="text-center">
               <p class="my-0 ms-2">
-                配置文件编辑器
+                配置文件编辑器 <small class="text-muted">{{ conf_path }}</small>
               </p>
             </div>
           </div>
@@ -127,12 +127,8 @@
               <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
             </div>
             <div class="modal-body">
-              <p class="mx-3">若您设置了 Telegram 账号, 请回到<a href="{{ prefix }}/console">控制台</a>并点击右上方的重启按钮以登陆各账号.</p>
-              <hr>
-              <p class="mx-3">否则, 请将下方内容写入托管平台的 <span class="text-info cursor-pointer" id="env-name">EK_CONFIG</span> 环境变量, 否则配置将在重启后丢失.</p>
-              <div id="modal-data-box" class="mx-3 my-3 p-3 cursor-pointer">
-                <code class="text-dark" id="modal-data"></code>
-              </div>
+              <p class="mx-3">配置已成功写入本地文件 <code>{{ conf_path }}</code>, 容器重建后不会丢失.</p>
+              <p class="mx-3">若配置中包含账号且后台正在运行, 进程已自动重启以应用新配置. 可前往<a href="{{ prefix }}/console">控制台</a>查看日志或点击立即执行.</p>
             </div>
           </div>
         </div>

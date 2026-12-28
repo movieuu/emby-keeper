@@ -20,26 +20,18 @@ window.addEventListener('DOMContentLoaded', function() {
         statusMsgBadge.classList.remove("d-none");
         axios.post(basePrefix + '/config/save', {"config": editor.getDoc().getValue()})
             .then(function(response) {
-                const modalBody = document.querySelector('.modal-body');
-                if (response.data) {
-                    document.getElementById('modal-data').textContent = response.data;
-                    modalBody.children[0].style.display = 'none';  // Hide Telegram message
-                    modalBody.children[1].style.display = 'block'; // Show hr
-                    modalBody.children[2].style.display = 'block'; // Show env var message
-                    modalBody.children[3].style.display = 'block'; // Show copy box
-                } else {
-                    modalBody.children[0].style.display = 'block'; // Show Telegram message
-                    modalBody.children[1].style.display = 'none';  // Hide hr
-                    modalBody.children[2].style.display = 'none';  // Hide env var message
-                    modalBody.children[3].style.display = 'none';  // Hide copy box
-                }
                 var saveModal = new bootstrap.Modal(document.getElementById('saveModal'));
                 saveModal.show();
-                statusMsgBadge.classList.add("d-none");
+                statusMsg.innerText = '已写入本地文件并生效';
             })
             .catch(function(error) {
                 console.error(error);
-                statusMsg.innerText = '保存失败, 请检查您的网络并重试';
+                var detail = '请检查您的网络并重试';
+                if (error.response && error.response.data) {
+                    detail = typeof error.response.data === 'string' ? error.response.data : JSON.stringify(error.response.data);
+                }
+                statusMsg.innerText = '保存失败 (配置未写入)';
+                window.alert('配置保存失败:\n\n' + detail);
             });
     });
     document.getElementById('example-btn').addEventListener('click', function() {

@@ -1,0 +1,29 @@
+# 推荐用法: 将此文件放在宿主机某目录 (例如 /opt/embykeeper/), 执行:
+#   mkdir -p data
+#   docker compose pull && docker compose up -d
+# 浏览器访问 http://服务器IP:1818 (或 http://localhost:1818), 密码为下面的 EK_WEBPASS
+# 所有持久化数据都在 ./data 目录:
+#   - config.toml  配置文件 (网页 /config 页修改保存后直接覆盖它; 在本地改它后网页刷新也会同步)
+#   - cache.json   登录凭据 / 缓存
+#   - logs/        运行日志
+
+services:
+  embykeeper:
+    image: ghcr.io/movieuu/emby-keeper:latest
+    container_name: embykeeper
+    restart: unless-stopped
+    environment:
+      # 网页登录密码 (必填, 不要用 your-password)
+      EK_WEBPASS: "请修改为你的密码"
+      # 可选: 填入智谱 API Key 后, 终点站视觉验证码直接使用智谱;
+      # 其他图片验证码在本地 OCR 重试失败时也会自动调用智谱 glm-4v-flash 兜底
+      ZHIPU_API_KEY: ""
+      # 可选: 想换智谱模型时设置 (默认 glm-4v-flash 免费视觉模型)
+      # ZHIPU_VISION_MODEL: "glm-4v-flash"
+      # 可选: 默认 1 表示跳过官方认证服务器直接本地签到; 改 0 可尝试在线认证 (超时也会本地放行)
+      # EK_SKIP_AUTH: "1"
+      TZ: "Asia/Shanghai"
+    ports:
+      - "1818:1818"
+    volumes:
+      - ./data:/app

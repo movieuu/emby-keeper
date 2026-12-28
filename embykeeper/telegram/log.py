@@ -35,7 +35,7 @@ class TelegramStream(io.TextIOWrapper):
                 logger.warning("推送消息到 Telegram 失败.")
                 show_exception(e)
             else:
-                if not result:
+                if result is False:
                     logger.warning(f"推送消息到 Telegram 失败.")
             finally:
                 self.queue.task_done()

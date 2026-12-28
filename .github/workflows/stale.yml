@@ -12,6 +12,7 @@ permissions:
 
 jobs:
   stale:
+    if: github.repository == 'emby-keeper/emby-keeper'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/stale@v9

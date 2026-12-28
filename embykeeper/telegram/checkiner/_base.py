@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime, timedelta
+import os
 import random
 import re
 from abc import ABC, abstractmethod
@@ -28,6 +29,7 @@ from thefuzz import fuzz, process
 
 from embykeeper import __name__ as __product__
 from embykeeper.ocr import CharRange, OCRService
+from embykeeper.vision import zhipu_api_key, zhipu_gpt, zhipu_ocr_image
 from embykeeper.runinfo import RunContext
 from embykeeper.utils import show_exception, to_iterable, format_timedelta_human, AsyncCountPool
 from embykeeper.config import config
@@ -60,7 +62,7 @@ default_keywords = {
         "你有号吗",
     ),
     "too_many_tries_fail": ("已尝试", "过多"),
-    "checked": ("只能", "已经", "过了", "签过", "明日再来", "重复签到"),
+    "checked": ("只能", "已经", "过了", "签过", "明日再来", "重复签到", "今日已签到", "今天已签到"),
     "fail": ("失败", "错误", "超时"),
     "success": ("成功", "通过", "完成", "获得"),
 }
@@ -521,40 +523,79 @@ class BotCheckin(BaseBotCheckin):
         else:
             return MessageType.IGNORE
 
-    async def on_photo(self, message: Message):
-        """分析传入的验证码图片并返回验证码."""
-        data = await self.client.download_media(message, in_memory=True)
+    def _clean_captcha(self, text: str) -> str:
+        return (text or "").translate(str.maketrans("", "", string.punctuation)).replace(" ", "")
+
+    def _captcha_len_ok(self, captcha: str) -> bool:
+        return not self.bot_captcha_len or len(captcha) in to_iterable(self.bot_captcha_len)
+
+    async def _local_ocr(self, data, is_gif: bool = False) -> str:
         ocr = await OCRService.get(
             ocr_name=self.ocr,
             char_range=self.bot_captcha_char_range,
         )
+        with ocr:
+            ocr_text = await ocr.run(data, gif=is_gif)
+        return self._clean_captcha(ocr_text)
 
-        try:
-            with ocr:
-                is_gif = getattr(data, "name", "").endswith(".gif")
-                ocr_text = await ocr.run(data, gif=is_gif)
-                if not ocr_text:
-                    self.log.info(f"签到失败: 接收到空验证码, 正在重试.")
-                    await self.retry()
-                    return
+    async def on_photo(self, message: Message):
+        """分析传入的验证码图片并返回验证码. 本地 OCR 识别失败或重试时可用智谱视觉模型兜底."""
+        data = await self.client.download_media(message, in_memory=True)
+        is_gif = getattr(data, "name", "").endswith(".gif")
+        image_bytes = data.getvalue() if hasattr(data, "getvalue") else bytes(data)
 
-                captcha = ocr_text.translate(str.maketrans("", "", string.punctuation)).replace(" ", "")
+        use_zhipu_first = bool(zhipu_api_key()) and (
+            os.environ.get("EK_CAPTCHA_ENGINE", "").strip().lower() == "zhipu" or self.current_retries > 0
+        )
 
-            if captcha:
-                self.log.debug(f"[gray50]接收验证码: {captcha}.[/]")
-                if self.bot_captcha_len and len(captcha) not in to_iterable(self.bot_captcha_len):
-                    self.log.info(f"签到失败: 验证码低于设定长度, 正在重试.")
-                    await self.retry()
-                else:
-                    await asyncio.sleep(random.uniform(2, 4))
-                    await self.on_captcha(message, captcha)
-            else:
-                self.log.info(f"签到失败: 接收到空验证码, 正在重试.")
-                await self.retry()
-        except asyncio.TimeoutError:
-            self.log.info("签到失败: 验证码识别失败, 正在重试.")
+        captcha = None
+        via = None
+        last_err = ""
+
+        async def try_local():
+            nonlocal last_err
+            try:
+                text = await self._local_ocr(data, gif=is_gif)
+            except asyncio.TimeoutError:
+                last_err = "本地 OCR 超时"
+                return None
+            except Exception as e:
+                last_err = f"本地 OCR 异常: {e}"
+                return None
+            if not text:
+                last_err = "本地 OCR 识别为空"
+            return text
+
+        async def try_zhipu():
+            nonlocal last_err
+            text = await zhipu_ocr_image(image_bytes, self.bot_captcha_char_range, self.bot_captcha_len)
+            if not text:
+                last_err = "智谱识别为空或调用失败"
+            return text
+
+        # 第一次优先本地 OCR (快且不依赖外部接口); 重试或配置指定时优先智谱视觉
+        steps = ("zhipu", "local") if use_zhipu_first else ("local", "zhipu")
+        for idx, method in enumerate(steps):
+            if method == "zhipu" and not zhipu_api_key():
+                continue
+            candidate = await (try_zhipu() if method == "zhipu" else try_local())
+            if candidate and self._captcha_len_ok(candidate):
+                captcha = candidate
+                via = "智谱视觉" if method == "zhipu" else "本地 OCR"
+                break
+            elif candidate and not self._captcha_len_ok(candidate):
+                last_err = f"识别结果 [{candidate}] 不符合长度要求 {self.bot_captcha_len}"
+            if idx == 0 and not zhipu_api_key() and method == "local":
+                # 未配置智谱时维持原有逻辑, 本地识别失败即重试
+                break
+
+        if captcha:
+            self.log.info(f"验证码识别 ({via}): {captcha}.")
+            await asyncio.sleep(random.uniform(2, 4))
+            await self.on_captcha(message, captcha)
+        else:
+            self.log.info(f"签到失败: 验证码识别未通过 ({last_err}), 正在重试.")
             await self.retry()
-            return
 
     async def on_captcha(self, message: Message, captcha: str):
         """
@@ -573,20 +614,22 @@ class BotCheckin(BaseBotCheckin):
         elif any(
             s in text for s in to_iterable(self.bot_account_fail_keywords) or default_keywords["account_fail"]
         ):
-            self.log.warning(f"签到失败: 账户错误.")
+            snippet = " ".join(text.split())[:120]
+            self.log.warning(f"签到失败: 账户错误 (触发消息: {snippet}).")
             await self.fail()
         elif any(
             s in text
             for s in to_iterable(self.bot_too_many_tries_fail_keywords)
             or default_keywords["too_many_tries_fail"]
         ):
-            self.log.warning(f"签到失败: 尝试次数过多.")
+            self.log.warning(f"签到失败: 尝试次数过多 ({text[:80].strip()}).")
             await self.fail()
         elif any(s in text for s in to_iterable(self.bot_checked_keywords) or default_keywords["checked"]):
             self.log.info(f"今日已经签到过了.")
             await self.finish(RunStatus.NONEED, "今日已签到")
         elif any(s in text for s in to_iterable(self.bot_fail_keywords) or default_keywords["fail"]):
-            self.log.info(f"签到失败: 验证码错误或网络错误, 正在重试.")
+            snippet = " ".join(text.split())[:120]
+            self.log.info(f"签到失败: 机器人返回失败提示 [{snippet}], 正在重试.")
             await self.retry()
         elif any(s in text for s in to_iterable(self.bot_success_keywords) or default_keywords["success"]):
             if await self.before_success():
@@ -653,6 +696,8 @@ class BotCheckin(BaseBotCheckin):
             )
             for _ in range(3):
                 answer, by = await Link(self.client).gpt(prompt)
+                if not answer and zhipu_api_key():
+                    answer, by = await zhipu_gpt(prompt)
                 if answer:
                     self.log.debug(f"智能回答 ({by}): {answer}")
                     if "[NO_RESP]" in answer:

@@ -45,9 +45,7 @@ class TerminusCheckin(AnswerBotCheckin):
 
         prompt = (
             "请根据图片内容，从候选项中选出最匹配的一项。\n"
-            "候选项如下：\n"
-            + "\n".join("- " + x for x in options_cleaned)
-            + "\n\n"
+            "候选项如下：\n" + "\n".join("- " + x for x in options_cleaned) + "\n\n"
             "要求：\n"
             "1. 只能输出候选项中的一个；\n"
             "2. 不要解释；\n"
@@ -61,22 +59,14 @@ class TerminusCheckin(AnswerBotCheckin):
                 {
                     "role": "user",
                     "content": [
-                        {
-                            "type": "image_url",
-                            "image_url": {
-                                "url": image_url
-                            }
-                        },
-                        {
-                            "type": "text",
-                            "text": prompt
-                        }
-                    ]
+                        {"type": "image_url", "image_url": {"url": image_url}},
+                        {"type": "text", "text": prompt},
+                    ],
                 }
             ],
             # 将 0 改为 0.01，避免智谱 API 因极端值报错或返回空内容
             "temperature": 0.01,
-            "max_tokens": 32
+            "max_tokens": 32,
         }
 
         headers = {

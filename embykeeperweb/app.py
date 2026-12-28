@@ -10,6 +10,7 @@ import os
 import pty
 import select
 import fcntl
+from pathlib import Path
 import struct
 from subprocess import Popen, PIPE
 import termios
@@ -25,15 +26,16 @@ from flask_socketio import SocketIO
 from flask_login import LoginManager, login_user, login_required, current_user
 from werkzeug.middleware.proxy_fix import ProxyFix
 
-
 try:
     import tomllib
 except ImportError:
     import tomli as tomllib
 
+from pydantic import ValidationError
+
 from embykeeper.config import config as ek_config
 from embykeeper.cache import cache as ek_cache
-from embykeeper.schema import Config
+from embykeeper.schema import Config, format_errors
 
 from . import __version__
 
@@ -58,6 +60,9 @@ app.config["proc"] = None
 app.config["hist"] = ""
 app.config["faillog"] = []
 app.config["config"] = ""
+app.config["mongodb"] = ""
+app.config["config_path"] = None
+app.config["save_lock"] = threading.Lock()
 
 version = f"V{__version__}"
 
@@ -132,28 +137,141 @@ def login_submit():
     return render_template("login.html", emsg=emsg, version=version, prefix=app.config["BASE_PREFIX"])
 
 
+def get_basedir() -> str:
+    args = list(app.config.get("args") or [])
+    for i, arg in enumerate(args):
+        if arg in ("--basedir", "-B") and i + 1 < len(args):
+            return args[i + 1]
+        if arg.startswith("--basedir="):
+            return arg.split("=", 1)[1]
+    return os.environ.get("EMBYKEEPERAPI_BASEDIR") or "/app"
+
+
+def get_conf_file() -> Path:
+    custom = os.environ.get("EK_CONFIG_FILE", "").strip()
+    if custom:
+        return Path(custom)
+    return Path(get_basedir()) / "config.toml"
+
+
+def atomic_write_text(path: Path, text: str):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def starter_config() -> str:
+    return """# Embykeeper 配置文件 (已自动持久化到本地目录, 容器重建不会丢失)
+# 直接在此页面修改并点击「保存」后, 会自动覆盖本地 config.toml 并重启后台任务生效。
+# 也可以直接在宿主机编辑挂载目录中的 config.toml, 保存后刷新本页面即可看到最新内容。
+
+[checkiner]
+time_range = "<11:00AM,11:00PM>"  # 每日签到时间窗口
+random_start = 60                 # 各站点随机错开时间 (分钟), 设为 0 则不随机延迟
+timeout = 120                     # 单站点超时秒数
+retries = 4                       # 失败最大重试次数
+concurrency = 1                   # 同时签到的最大站点数 (设 2~3 可明显加快整轮速度)
+
+# Telegram 账号: 复制下方示例去掉注释并填入手机号即可添加多个账号。
+# 首次登录若未提供 session, 会自动尝试手机号验证码登录; 成功后凭据缓存在数据目录 cache.json 中。
+# [[telegram.account]]
+# phone = "+8613800138000"
+# checkiner = true
+
+# 常用站点筛选: 默认启用内置站点, 也可以指定全部站点排除社工库并追加自定义模板机器人:
+# [site]
+# checkiner = ["all", "-sgk", "templ_a<pilipili_robot>"]
+
+# 模板 A (发送 /start 后点击签到按钮的机器人), 可指定自定义签到按钮名称:
+# [checkiner."templ_a<pilipili_robot>"]
+# name = "pilipili"
+# bot_checkin_button = ["每日签到", "签到"]
+
+# 模板 B (发送指令或群聊发言的机器人):
+# [checkiner."templ_b<SomeBot>"]
+# name = "示例"
+# bot_checkin_cmd = ["/checkin"]
+"""
+
+
+def init_config_file():
+    conf_file = get_conf_file()
+    app.config["config_path"] = str(conf_file)
+    conf_file.parent.mkdir(parents=True, exist_ok=True)
+
+    text = None
+    if conf_file.is_file() and conf_file.stat().st_size > 0:
+        try:
+            text = conf_file.read_text(encoding="utf-8")
+            logger.info(f'已从本地文件加载配置: "{conf_file}"')
+        except OSError as e:
+            logger.error(f'读取配置文件 "{conf_file}" 失败: {e}')
+
+    if text is None:
+        env_config = os.environ.get("EK_CONFIG", "").strip()
+        if env_config:
+            try:
+                raw = base64.b64decode(re.sub(r"\s+", "", env_config).encode()).decode()
+                tomllib.loads(raw)
+                text = raw.replace("\r\n", "\n")
+                logger.info(f'已将环境变量 EK_CONFIG 迁移写入本地配置文件 "{conf_file}".')
+            except Exception as e:
+                logger.warning(f"解析环境变量 EK_CONFIG 失败, 未写入文件: {e}")
+
+    if text is None and app.config.get("mongodb"):
+        try:
+            mongo_cfg = ek_cache.get("config", None)
+            if mongo_cfg:
+                raw = base64.b64decode(re.sub(r"\s+", "", mongo_cfg).encode()).decode()
+                tomllib.loads(raw)
+                text = raw.replace("\r\n", "\n")
+                logger.info(f'已从 MongoDB 导出配置到本地配置文件 "{conf_file}".')
+        except Exception as e:
+            logger.warning(f"从 MongoDB 读取配置失败, 使用初始模板: {e}")
+
+    if text is None:
+        text = starter_config()
+        logger.info(f'已生成初始配置文件 "{conf_file}", 请在网页中编辑后保存.')
+
+    try:
+        atomic_write_text(conf_file, text)
+    except OSError as e:
+        logger.error(f'写入配置文件 "{conf_file}" 失败 (请检查目录挂载与权限): {e}')
+
+    app.config["config"] = base64.b64encode(text.encode()).decode()
+
+
 @bp.route("/config", methods=["GET"])
 @login_required
 def config():
-    return render_template("config.html", version=version, prefix=app.config["BASE_PREFIX"])
+    return render_template(
+        "config.html",
+        version=version,
+        prefix=app.config["BASE_PREFIX"],
+        conf_path=app.config.get("config_path") or str(get_conf_file()),
+    )
 
 
 @bp.route("/config/current", methods=["GET"])
 def config_current():
     if not is_authenticated():
         return "Not authenticated", 401
-    if not app.config["mongodb"]:
-        data = app.config["config"]
-    else:
-        data = ek_cache.get("config", None)
+    conf_file = get_conf_file()
+    if conf_file.is_file():
+        try:
+            text = conf_file.read_text(encoding="utf-8")
+            if text.strip():
+                return jsonify(text), 200
+        except OSError:
+            pass
+    data = app.config["config"] if not app.config["mongodb"] else ek_cache.get("config", None)
     if not data:
         return "Config missing", 404
     try:
         data = base64.b64decode(re.sub(r"\s+", "", data).encode()).decode()
-    except binascii.Error:
-        logger.error("Config string malformed.")
-        return "Config malformed", 400
-    if isinstance(data, bytes):
+    except (binascii.Error, UnicodeDecodeError):
         logger.error("Config string malformed.")
         return "Config malformed", 400
     return jsonify(data), 200
@@ -171,18 +289,56 @@ def config_example():
 def config_save():
     if not is_authenticated():
         return "Not authenticated", 401
-    data = request.get_json().get("config")
-    # Parse with tomllib to get clean dict without comments
-    clean_dict = tomllib.loads(data)
-    # Use tomlkit to convert back to TOML string
-    clean_data = tomlkit.dumps(clean_dict)
-    encoded_data = base64.b64encode(clean_data.encode()).decode()
-    if not app.config["mongodb"]:
+    payload = request.get_json(silent=True) or {}
+    data = payload.get("config", "")
+    if not isinstance(data, str) or not data.strip():
+        return "配置内容不能为空.", 400
+
+    text = data.replace("\r\n", "\n")
+    try:
+        clean_dict = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        return f"TOML 语法错误: {e}", 400
+
+    try:
+        cfg_model = Config(**clean_dict)
+    except ValidationError as e:
+        return f"配置项校验未通过 (未写入文件):\n{format_errors(e)}", 400
+
+    with app.config["save_lock"]:
+        conf_file = get_conf_file()
+        try:
+            atomic_write_text(conf_file, text)
+        except OSError as e:
+            return f"写入本地配置文件失败: {e}", 500
+
+        encoded_data = base64.b64encode(text.encode()).decode()
         app.config["config"] = encoded_data
-        return jsonify(encoded_data), 200
-    else:
-        ek_cache.set("config", encoded_data)
-        return "", 200
+        app.config["config_path"] = str(conf_file)
+        if app.config["mongodb"]:
+            try:
+                ek_cache.set("config", encoded_data)
+            except Exception as e:
+                logger.warning(f"同步配置到 MongoDB 失败 (本地文件已保存): {e}")
+
+        logger.info(f'配置已保存并覆盖到本地文件: "{conf_file}"')
+        has_accounts = bool(
+            cfg_model.telegram.account or cfg_model.emby.account or cfg_model.subsonic.account
+        )
+        proc = app.config["proc"]
+        if proc is not None and proc.poll() is None:
+            logger.info("正在自动重启后台签到进程以应用新配置...")
+            app.config["fd"] = None
+            app.config["proc"] = None
+            app.config["hist"] = ""
+            kill_proc(proc)
+            start_proc(instant=False)
+        elif has_accounts:
+            app.config["fd"] = None
+            app.config["proc"] = None
+            start_proc(instant=False)
+
+    return jsonify({"saved": True, "path": str(conf_file)}), 200
 
 
 @bp.route("/healthz")
@@ -253,7 +409,7 @@ def read_and_forward_pty_output():
             try:
                 with app.config["lock"]:
                     if app.config["fd"]:
-                        (data, _, _) = select.select([app.config["fd"]], [], [], 1.0)
+                        data, _, _ = select.select([app.config["fd"]], [], [], 1.0)
                         if data:
                             output = os.read(app.config["fd"], max_read_bytes).decode(errors="ignore")
                             app.config["hist"] += output
@@ -278,22 +434,49 @@ def disconnect_on_proc_exit(proc: Popen):
 
 def start_proc(instant=False):
     master_fd, slave_fd = pty.openpty()
-    args = ["embykeeper", *app.config["args"]]
+    conf_file = Path(app.config.get("config_path") or get_conf_file())
+    basedir = get_basedir()
+
+    # 以磁盘上的 config.toml 为准启动子进程 (非 --public 模式), 使其自动监听并热重载本地文件修改
+    raw_args = list(app.config.get("args") or [])
+    clean_args = []
+    skip_next = False
+    for a in raw_args:
+        if skip_next:
+            skip_next = False
+            continue
+        if a in ("--basedir", "-B"):
+            skip_next = True
+            continue
+        if a.startswith("--basedir="):
+            continue
+        if a in ("--public", "-P"):
+            continue
+        if not a.startswith("-") and a.endswith(".toml"):
+            continue
+        clean_args.append(a)
+
+    args = ["embykeeper", str(conf_file), "--basedir", str(basedir), *clean_args]
     if instant:
         args.append("--instant")
+    env = {
+        **os.environ,
+        "TZ": "Asia/Shanghai",
+    }
+    # 移除 EK_CONFIG, 避免环境变量覆盖或干扰文件配置的热加载
+    env.pop("EK_CONFIG", None)
     p = Popen(
         args,
         stdin=slave_fd,
         stdout=slave_fd,
         stderr=slave_fd,
-        env={
-            **os.environ,
-            "EK_CONFIG": app.config["config"],
-            "EK_MONGODB": app.config["mongodb"],
-            "TZ": "Asia/Shanghai",
-        },
+        env=env,
         preexec_fn=os.setsid,
     )
+    try:
+        os.close(slave_fd)
+    except OSError:
+        pass
     socketio.start_background_task(target=disconnect_on_proc_exit, proc=p)
     atexit.register(exit_handler)
     app.config["fd"] = master_fd
@@ -339,7 +522,8 @@ def kill():
 def kill_proc(proc: Popen):
     try:
         proc.send_signal(signal.SIGINT)
-        for _ in range(20):
+        # 给子进程最多 10 秒优雅退出 (关闭 Pyrogram SQLite 会话, 避免 closed database 异常)
+        for _ in range(100):
             if proc.poll() is not None:
                 break
             time.sleep(0.1)
@@ -368,6 +552,13 @@ def run(
     wait: bool = False,
     prefix: str = typer.Option("", envvar="EK_BASE_PREFIX", help="Base URL prefix (e.g. /ek)"),
 ):
+    from embykeeperapi.auth import validate_webpass
+
+    try:
+        validate_webpass()
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
     app.config["args"] = ctx.args
     app.config["BASE_PREFIX"] = prefix.rstrip("/")
     set_static_url_path(app, app.config["BASE_PREFIX"])
@@ -378,6 +569,7 @@ def run(
     if app.config["mongodb"]:
         ek_config.set(Config())
         ek_config.mongodb = app.config["mongodb"]
+    init_config_file()
     if not wait:
         start_proc(instant=True)
     logger.info(f"Embykeeper webserver started at {host}:{port} with prefix {prefix or '/'}")

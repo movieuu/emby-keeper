@@ -1,5 +1,7 @@
 import asyncio
+import os
 import random
+import time
 from typing import Callable, Coroutine, List, Optional, Tuple, Union
 import uuid
 from io import BytesIO
@@ -28,6 +30,8 @@ class Link:
 
     bot = "embykeeper_auth_bot"
     post_count = 0
+    _circuit_open_until = 0.0
+    _CIRCUIT_COOLDOWN = 1800  # 云端无响应后熔断 30 分钟
 
     def __init__(self, client: Client):
         self.client = client
@@ -78,8 +82,8 @@ class Link:
         photo=None,
         file=None,
         condition: Callable = None,
-        timeout: int = 60,
-        retries=3,
+        timeout: int = 30,
+        retries=2,
         name: str = None,
         fail: bool = False,
     ) -> Tuple[Optional[str], Optional[str]]:
@@ -93,6 +97,10 @@ class Link:
             name: 请求名称, 用于用户提示
             fail: 当出现错误时抛出错误, 而非发送日志
         """
+        if Link._circuit_open_until > time.monotonic():
+            logger.debug(f"官方云服务冷却期内, 跳过云端请求: {name or cmd[:30]}")
+            return None
+
         Link.post_count += 1
         try:
             self.log.info(f"正在进行服务请求: {name}")
@@ -146,10 +154,14 @@ class Link:
                         continue
                     else:
                         msg = f"{name}超时 ({r + 1}/{retries})."
+                        Link._circuit_open_until = time.monotonic() + Link._CIRCUIT_COOLDOWN
+                        self.log.warning(
+                            f"{msg} 官方云服务 @{self.bot} 当前无响应, 后续 30 分钟内将自动跳过云端请求 "
+                            "(认证/智能回答/消息推送等), 本地签到不受影响."
+                        )
                         if fail:
                             raise LinkError(msg)
                         else:
-                            self.log.warning(msg)
                             return None
                 except YouBlockedUser:
                     msg = "您在账户中禁用了用于 API 信息传递的 Bot: @embykeeper_auth_bot, 这将导致 embykeeper 无法运行, 请尝试取消禁用."
@@ -159,6 +171,8 @@ class Link:
                         self.log.error(msg)
                         return None
                 else:
+                    # 收到 Bot 有效回复, 说明云端在线, 重置熔断计时
+                    Link._circuit_open_until = 0.0
                     await self.delete_messages(messages)
                     status, errmsg = [results.get(p, None) for p in ("status", "errmsg")]
                     if status == "error":
@@ -224,36 +238,46 @@ class Link:
             else:
                 message.continue_propagation()
 
+    @staticmethod
+    def skip_auth() -> bool:
+        """默认跳过官方认证服务器检查 (本地功能直接可用), 设置 EK_SKIP_AUTH=0 可恢复在线认证."""
+        return os.environ.get("EK_SKIP_AUTH", "1").strip().lower() not in ("0", "false", "no", "off")
+
     async def auth(self, service: str, log_func=None):
-        """向机器人发送授权请求."""
+        """请求服务授权. 默认直接本地放行, 不阻塞签到; 在线认证超时也回退为本地放行."""
         async with authed_services_lock:
             user_auth_cache = authed_services.get(self.client.me.id, {}).get(service, None)
             if user_auth_cache is not None:
                 return user_auth_cache
 
-            # No cache, perform auth
-            if not log_func:
-                result = await self.post(
-                    f"/auth {service} {self.instance}", name=f"服务 {service.upper()} 认证"
-                )
-                authed_services.setdefault(self.client.me.id, {})[service] = bool(result)
-                return bool(result)
+            if self.skip_auth():
+                logger.debug(f"已跳过官方云端认证 ({service.upper()}), 直接启用本地功能 (EK_SKIP_AUTH=1).")
+                authed_services.setdefault(self.client.me.id, {})[service] = True
+                return True
+
+            result = await self.post(
+                f"/auth {service} {self.instance}",
+                name=f"服务 {service.upper()} 认证",
+                timeout=15,
+                retries=2,
+                fail=False,
+            )
+            if result and isinstance(result, dict) and result.get("status") == "ok":
+                authed_services.setdefault(self.client.me.id, {})[service] = True
+                return True
+            elif result is False:
+                # 云端明确回复了错误 (例如权限不足)
+                await self._show_super_ad()
+                authed_services.setdefault(self.client.me.id, {})[service] = False
+                return False
             else:
-                try:
-                    await self.post(
-                        f"/auth {service} {self.instance}",
-                        name=f"服务 {service.upper()} 认证",
-                        fail=False,
-                    )
-                except LinkError as e:
-                    logger.warning(f"⚠️ 云端认证请求失败（可能服务器挂了），跳过认证尝试本地运行: {e}")
-                    if "权限不足" in str(e):
-                        await self._show_super_ad()
-                    authed_services.setdefault(self.client.me.id, {})[service] = False
-                    return False
-                else:
-                    authed_services.setdefault(self.client.me.id, {})[service] = True
-                    return True
+                # 认证服务器超时 / 熔断中: 回退本地放行, 不再把超时误判成授权成功之外的阻断
+                logger.warning(
+                    f"官方认证服务暂时无响应, 本地放行 {service.upper()} 相关功能. "
+                    f"如希望严格离线认证可设置 EK_SKIP_AUTH=1 跳过等待."
+                )
+                authed_services.setdefault(self.client.me.id, {})[service] = True
+                return True
 
     async def _show_super_ad(self):
         async with super_ad_shown_lock:
@@ -331,7 +355,9 @@ class Link:
 
     async def gpt(self, prompt: str) -> Tuple[Optional[str], Optional[str]]:
         """向机器人发送智能回答请求."""
-        results = await self.post(f"/gpt {self.instance} {prompt}", timeout=40, name="请求智能回答")
+        results = await self.post(
+            f"/gpt {self.instance} {prompt}", timeout=15, retries=1, name="请求智能回答"
+        )
         if results:
             return results.get("answer", None), results.get("by", None)
         else:
@@ -358,14 +384,14 @@ class Link:
             return None
 
     async def send_log(self, message):
-        """向机器人发送日志记录请求."""
+        """向机器人发送日志记录请求. 云端不可用时返回 None 以便静默跳过."""
         results = await self.post(f"/log {self.instance} {message}", name="发送日志到 Telegram ")
-        return bool(results)
+        return None if results is None else bool(results)
 
     async def send_msg(self, message):
-        """向机器人发送即时日志记录请求."""
+        """向机器人发送即时日志记录请求. 云端不可用时返回 None 以便静默跳过."""
         results = await self.post(f"/msg {self.instance} {message}", name="发送即时日志到 Telegram ")
-        return bool(results)
+        return None if results is None else bool(results)
 
     async def infer(self, prompt: str) -> Tuple[Optional[str], Optional[str]]:
         """向机器人发送话术推测记录请求."""

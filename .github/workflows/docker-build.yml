@@ -2,16 +2,22 @@ name: Build and Push Docker Image
 
 on:
   push:
-    branches: [ "main" ] # 如果你的主分支叫 master，请改为 master
-  workflow_dispatch:      # 允许你以后手动点击按钮触发构建
+    branches: [ "main" ]
+    tags: [ "v*" ]
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "手动构建时附加的镜像标签 (留空则只推 latest)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  packages: write
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -26,12 +32,58 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Compute image tags
+        id: meta
+        run: |
+          IMAGE="ghcr.io/${{ github.repository }}"
+          TAGS="${IMAGE}:latest"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAGS="${TAGS},${IMAGE}:${GITHUB_REF_NAME}"
+          elif [ -n "${{ inputs.tag_name }}" ]; then
+            TAGS="${TAGS},${IMAGE}:${{ inputs.tag_name }}"
+          fi
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+
       - name: Build and push
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v6
         with:
           context: .
+          file: ./Dockerfile
           push: true
-          # 自动使用你的用户名/仓库名，无需手动修改
-          tags: ghcr.io/${{ github.repository }}:latest
-          # 确保群晖的 Intel/AMD 芯片兼容性
+          tags: ${{ steps.meta.outputs.tags }}
           platforms: linux/amd64
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: false
+          body: |
+            基于上游 v8.1.1 合并并修复的社区维护版本（本地持久化配置、去云端认证阻塞、签到器修复、智谱验证码兜底）。
+
+            ### 拉取镜像
+            ```bash
+            docker pull ghcr.io/${{ github.repository }}:latest
+            ```
+
+            ### 运行 (保留原有 1818 网页控制台, 挂载本地目录持久化配置)
+            ```yaml
+            services:
+              embykeeper:
+                image: ghcr.io/${{ github.repository }}:latest
+                container_name: embykeeper
+                restart: unless-stopped
+                environment:
+                  EK_WEBPASS: 你的网页登录密码
+                  ZHIPU_API_KEY: 可选, 填入智谱APIKey可启用智谱验证码识别兜底与视觉签到
+                  TZ: Asia/Shanghai
+                ports:
+                  - "1818:1818"
+                volumes:
+                  - ./data:/app
+            ```
+            升级方式: `docker compose pull && docker compose up -d`（或 `docker pull` 后重建容器，配置都在 `./data/config.toml` 不会丢）。

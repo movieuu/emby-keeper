@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 import random
 from io import BytesIO
@@ -54,16 +56,9 @@ class MooncakeCheckin(TemplateACheckin):
     @staticmethod
     def _flatten_keys(message: Message) -> list[str]:
         """提取消息中的所有按钮文本。"""
-        if not (
-            message.reply_markup
-            and getattr(message.reply_markup, "inline_keyboard", None)
-        ):
+        if not (message.reply_markup and getattr(message.reply_markup, "inline_keyboard", None)):
             return []
-        return [
-            button.text.strip()
-            for row in message.reply_markup.inline_keyboard
-            for button in row
-        ]
+        return [button.text.strip() for row in message.reply_markup.inline_keyboard for button in row]
 
     async def _find_answer_message(self) -> Optional[Message]:
         """
@@ -77,9 +72,7 @@ class MooncakeCheckin(TemplateACheckin):
                 return m
         return None
 
-    async def _find_target_message_and_key(
-        self, digit: str
-    ) -> tuple[Optional[Message], Optional[str]]:
+    async def _find_target_message_and_key(self, digit: str) -> tuple[Optional[Message], Optional[str]]:
         """
         多次尝试获取当前最新的按钮消息和对应的目标按钮。
         避免拿到旧消息或旧按钮快照。
@@ -89,9 +82,7 @@ class MooncakeCheckin(TemplateACheckin):
             if answer_msg:
                 keys = self._flatten_keys(answer_msg)
 
-                self.log.debug(
-                    f"[gray50]月饼当前按钮: {keys}, 目标数字: {digit}.[/]"
-                )
+                self.log.debug(f"[gray50]月饼当前按钮: {keys}, 目标数字: {digit}.[/]")
 
                 # 先精确匹配
                 for key in keys:
@@ -116,9 +107,7 @@ class MooncakeCheckin(TemplateACheckin):
         for attempt in range(1, self.click_retry_retries + 1):
             answer_msg, target_key = await self._find_target_message_and_key(digit)
             if not answer_msg or not target_key:
-                self.log.debug(
-                    f"[gray50]第 {attempt} 次点击前未找到可用按钮, 稍后重试.[/]"
-                )
+                self.log.debug(f"[gray50]第 {attempt} 次点击前未找到可用按钮, 稍后重试.[/]")
                 await asyncio.sleep(self.answer_wait_interval)
                 continue
 
@@ -126,14 +115,10 @@ class MooncakeCheckin(TemplateACheckin):
 
             try:
                 await answer_msg.click(target_key)
-                self.log.debug(
-                    f"[gray50]月饼已点击按钮: {target_key} (第 {attempt} 次尝试).[/]"
-                )
+                self.log.debug(f"[gray50]月饼已点击按钮: {target_key} (第 {attempt} 次尝试).[/]")
                 return True
             except (RPCError, MessageIdInvalid) as e:
-                self.log.debug(
-                    f"[gray50]第 {attempt} 次按钮点击失败: {e.__class__.__name__}, 稍后重试.[/]"
-                )
+                self.log.debug(f"[gray50]第 {attempt} 次按钮点击失败: {e.__class__.__name__}, 稍后重试.[/]")
                 await asyncio.sleep(self.answer_wait_interval)
 
         return False

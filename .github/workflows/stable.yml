@@ -11,6 +11,7 @@ permissions:
 
 jobs:
   update-stable:
+    if: github.repository == 'emby-keeper/emby-keeper'
     runs-on: ubuntu-latest
     steps:
     - name: Checkout code
