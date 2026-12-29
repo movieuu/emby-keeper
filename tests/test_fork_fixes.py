@@ -175,8 +175,10 @@ def _load_web_module(tmp_path, monkeypatch):
     if webapp.bp.name not in webapp.app.blueprints:
         webapp.app.register_blueprint(webapp.bp, url_prefix="")
     webapp.init_config_file()
-    monkeypatch.setattr(webapp, "start_proc", lambda instant=False: None)
+    started = []
+    monkeypatch.setattr(webapp, "start_proc", lambda instant=True: started.append(instant))
     monkeypatch.setattr(webapp, "kill_proc", lambda proc: None)
+    webapp._test_started = started
     return webapp
 
 
@@ -205,6 +207,8 @@ def test_web_config_save_and_current_sync_with_local_file(tmp_path, monkeypatch)
     )
     resp = client.post("/config/save", json={"config": new_toml})
     assert resp.status_code == 200, resp.get_data(as_text=True)
+    assert webapp._test_started == [True], "保存有效配置后应以 instant=True 重启子进程立即执行一轮签到"
+    started_after_save = list(webapp._test_started)
 
     # 1. 本地文件被覆盖且保留注释
     on_disk = conf_file.read_text(encoding="utf-8")
@@ -235,6 +239,7 @@ def test_web_config_save_and_current_sync_with_local_file(tmp_path, monkeypatch)
     assert r_schema.status_code == 400
     assert "unknown_field_abc" in r_schema.get_data(as_text=True)
     assert conf_file.read_text(encoding="utf-8") == edited
+    assert webapp._test_started == started_after_save, "非法配置被拒绝时不应重启子进程"
 
 
 @pytest.mark.asyncio

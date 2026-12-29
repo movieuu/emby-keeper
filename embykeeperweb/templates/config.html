@@ -128,7 +128,7 @@
             </div>
             <div class="modal-body">
               <p class="mx-3">配置已成功写入本地文件 <code>{{ conf_path }}</code>, 容器重建后不会丢失.</p>
-              <p class="mx-3">若配置中包含账号且后台正在运行, 进程已自动重启以应用新配置. 可前往<a href="{{ prefix }}/console">控制台</a>查看日志或点击立即执行.</p>
+              <p class="mx-3">若配置中包含账号, 后台进程已自动重启并立即开始执行一轮签到 (完成后仍会按定时任务继续运行). 可前往<a href="{{ prefix }}/console">控制台</a>查看日志.</p>
             </div>
           </div>
         </div>

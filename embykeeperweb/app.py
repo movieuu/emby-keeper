@@ -332,11 +332,11 @@ def config_save():
             app.config["proc"] = None
             app.config["hist"] = ""
             kill_proc(proc)
-            start_proc(instant=False)
+            start_proc(instant=True)
         elif has_accounts:
             app.config["fd"] = None
             app.config["proc"] = None
-            start_proc(instant=False)
+            start_proc(instant=True)
 
     return jsonify({"saved": True, "path": str(conf_file)}), 200
 
@@ -432,7 +432,7 @@ def disconnect_on_proc_exit(proc: Popen):
         socketio.emit("pty-output", {"output": output}, namespace="/pty")
 
 
-def start_proc(instant=False):
+def start_proc(instant=True):
     master_fd, slave_fd = pty.openpty()
     conf_file = Path(app.config.get("config_path") or get_conf_file())
     basedir = get_basedir()
